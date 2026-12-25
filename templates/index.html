@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DraftDesk</title>
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}">
+</head>
+<body>
+  <header class="topbar topbar-dashboard">
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1>DraftDesk</h1>
+        <p>AI newsroom for LinkedIn</p>
+      </div>
+    </div>
+  </header>
+
+  <div class="header-actions floating-actions">
+    <button id="schedule-btn" class="schedule-btn" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"></circle>
+        <polyline points="12 7 12 12 15.5 14"></polyline>
+      </svg>
+      <span>Schedule</span>
+      <span id="schedule-badge" class="schedule-badge {{ 'hidden' if not schedules else '' }}">{{ schedules | length }}/{{ max_schedules }}</span>
+    </button>
+    <button id="generate-btn" class="generate-btn" type="button">
+      <span class="btn-spinner" aria-hidden="true"></span>
+      <span class="btn-label">Generate Post</span>
+    </button>
+  </div>
+
+  <main class="container">
+    <section id="generation-panel" class="generation-panel hidden" aria-live="polite" aria-busy="false">
+      <div class="gen-top">
+        <div class="gen-heading">
+          <span class="gen-dot" aria-hidden="true"></span>
+          <span id="gen-step-text" class="gen-step-text">Preparing pipeline...</span>
+        </div>
+        <span id="gen-timer" class="gen-timer">0:00</span>
+      </div>
+      <div class="gen-progress-track" aria-hidden="true">
+        <div class="gen-progress-bar"></div>
+      </div>
+      <div class="gen-steps" aria-hidden="true">
+        <span class="gen-step" data-step="0">Fetch news</span>
+        <span class="gen-step" data-step="1">Select top 3</span>
+        <span class="gen-step" data-step="2">Summarize</span>
+        <span class="gen-step" data-step="3">Write post</span>
+        <span class="gen-step" data-step="4">Review</span>
+        <span class="gen-step" data-step="5">Create image</span>
+      </div>
+    </section>
+
+    <div id="status-bar" class="status-bar hidden" role="status" aria-live="polite"></div>
+
+    <section class="filter-bar" aria-label="AI news topic filters">
+      <div class="filter-head">
+        <div class="filter-title-group">
+          <span class="filter-title">Topic filters</span>
+          <span class="filter-hint">Always filtered for AI news · selected topics narrow results (AI + topic)</span>
+        </div>
+        <span id="filter-status" class="filter-status"></span>
+      </div>
+
+      <div class="filter-controls">
+        <div id="preset-chips" class="chip-group">
+          {% for preset in preset_filters %}
+            <button
+              class="filter-chip{{ ' active' if preset in filters else '' }}"
+              type="button"
+              data-preset-filter="{{ preset }}"
+              aria-pressed="{{ 'true' if preset in filters else 'false' }}"
+            >
+              {{ preset | capitalize }}
+            </button>
+          {% endfor %}
+        </div>
+
+        <div id="custom-chips" class="chip-group"></div>
+
+        <form id="filter-form" class="filter-form">
+          <label class="sr-only" for="filter-input">Add custom keyword filter</label>
+          <input
+            id="filter-input"
+            class="filter-input"
+            type="text"
+            maxlength="40"
+            placeholder="Add keyword (e.g. healthcare)"
+          >
+          <button class="filter-add-btn" type="submit">Add</button>
+        </form>
+      </div>
+    </section>
+
+    <div class="section-head">
+      <h2>Generated Posts</h2>
+      <span id="post-count" class="post-count">{{ posts | length }} post{{ '' if (posts | length) == 1 else 's' }}</span>
+    </div>
+
+    <section id="posts-grid" class="posts-grid">
+      {% if posts %}
+        {% for post in posts %}
+          <article class="post-card dashboard-card" data-post-url="/posts/{{ post.article_number }}">
+            <a class="card-media card-media-link" href="/posts/{{ post.article_number }}" aria-label="Open {{ post.headline or 'post' }}">
+              {% if post.image_url %}
+                <img
+                  src="{{ post.image_url }}"
+                  alt="{{ post.headline or 'Generated post visual' }}"
+                  loading="lazy"
+                  onerror="handleImageError(this)"
+                >
+                <div class="no-image hidden">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                    <circle cx="8.5" cy="9.5" r="1.5"></circle>
+                    <path d="M21 16l-5-5-4 4-2.5-2.5L3 19"></path>
+                  </svg>
+                  <span>No image available</span>
+                </div>
+              {% else %}
+                <div class="no-image">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                    <circle cx="8.5" cy="9.5" r="1.5"></circle>
+                    <path d="M21 16l-5-5-4 4-2.5-2.5L3 19"></path>
+                  </svg>
+                  <span>No image generated for this post</span>
+                </div>
+              {% endif %}
+            </a>
+
+            <div class="card-body">
+              <div class="card-meta">
+                <span class="badge {{ 'badge-approved' if post.approved else 'badge-draft' }}">
+                  {{ 'Approved' if post.approved else 'Draft' }}
+                </span>
+                {% if post.published %}
+                  <span class="badge badge-posted">Posted</span>
+                {% elif post.scheduled_at %}
+                  <span class="badge badge-scheduled" data-scheduled-at="{{ post.scheduled_at }}">Scheduled</span>
+                {% endif %}
+                {% if post.published_at %}
+                  <span class="meta-date" data-date="{{ post.published_at }}">{{ post.published_at[:10] }}</span>
+                {% endif %}
+                {% if post.url %}
+                  <a class="meta-link" href="{{ post.url }}" target="_blank" rel="noopener noreferrer">Source</a>
+                {% endif %}
+              </div>
+
+              {% if post.headline %}
+                <h3 class="card-title">
+                  <a class="card-title-link" href="/posts/{{ post.article_number }}">{{ post.headline }}</a>
+                </h3>
+              {% endif %}
+
+              <div class="dashboard-card-footer">
+                {% if post.published %}
+                  <button
+                    class="post-btn dashboard-post-btn is-posted"
+                    type="button"
+                    disabled
+                    aria-disabled="true"
+                    title="Already published to LinkedIn"
+                  >
+                    Posted
+                  </button>
+                {% else %}
+                  <div class="dashboard-action-row">
+                    <button
+                      class="post-btn"
+                      type="button"
+                      data-publish-post="{{ post.article_number }}"
+                      data-headline="{{ post.headline or 'Untitled post' }}"
+                      data-has-image="{{ 'true' if post.image_url else 'false' }}"
+                    >
+                      Post
+                    </button>
+                    {% if post.scheduled_at %}
+                      <button
+                        class="schedule-post-btn is-scheduled"
+                        type="button"
+                        data-schedule-post="{{ post.article_number }}"
+                        data-headline="{{ post.headline or 'Untitled post' }}"
+                        data-scheduled-at="{{ post.scheduled_at }}"
+                      >
+                        Edit Schedule
+                      </button>
+                    {% else %}
+                      <button
+                        class="schedule-post-btn"
+                        type="button"
+                        data-schedule-post="{{ post.article_number }}"
+                        data-headline="{{ post.headline or 'Untitled post' }}"
+                        data-scheduled-at=""
+                      >
+                        Schedule Post
+                      </button>
+                    {% endif %}
+                  </div>
+                {% endif %}
+              </div>
+            </div>
+          </article>
+        {% endfor %}
+      {% else %}
+        <div class="empty-state">
+          <h3>No posts generated yet</h3>
+          <p>Click <strong>Generate Post</strong> to fetch AI news and build your first LinkedIn post.</p>
+        </div>
+      {% endif %}
+    </section>
+  </main>
+
+  <div id="schedule-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="schedule-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="schedule-modal-title">Auto-Generate Schedules</h2>
+          <p>Runs the LangGraph pipeline daily at your local time.</p>
+        </div>
+        <button id="schedule-close-btn" class="modal-close" type="button" aria-label="Close schedules dialog">&times;</button>
+      </div>
+
+      <form id="schedule-form" class="schedule-form">
+        <label class="sr-only" for="schedule-time-input">Schedule time</label>
+        <input id="schedule-time-input" class="time-input" type="time" required>
+        <button id="add-schedule-btn" class="add-schedule-btn" type="submit">Add Schedule</button>
+      </form>
+
+      <div id="schedule-feedback" class="schedule-feedback hidden" role="status" aria-live="polite"></div>
+
+      <div class="schedule-list-head">
+        <span>Saved schedules</span>
+        <span id="schedule-limit-text">{{ schedules | length }} / {{ max_schedules }} used</span>
+      </div>
+
+      <ul id="schedule-list" class="schedule-list"></ul>
+    </div>
+  </div>
+
+  <div id="publish-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="publish-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="publish-modal-title">Publish to LinkedIn</h2>
+          <p>Review before posting publicly to your profile.</p>
+        </div>
+        <button id="publish-close-btn" class="modal-close" type="button" aria-label="Close publish dialog">&times;</button>
+      </div>
+      <div class="publish-preview">
+        <p id="publish-headline" class="publish-headline"></p>
+        <span id="publish-media-note" class="publish-media-note"></span>
+      </div>
+      <div class="modal-actions">
+        <button id="publish-cancel-btn" class="modal-secondary-btn" type="button">Cancel</button>
+        <button id="publish-confirm-btn" class="add-schedule-btn" type="button">Publish Now</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="post-schedule-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="post-schedule-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="post-schedule-modal-title">Schedule LinkedIn Post</h2>
+          <p id="post-schedule-headline">Choose when this post should be published.</p>
+        </div>
+        <button id="post-schedule-close-btn" class="modal-close" type="button" aria-label="Close post schedule dialog">&times;</button>
+      </div>
+
+      <form id="post-schedule-form" class="post-schedule-form">
+        <div class="field-group">
+          <label for="post-schedule-date">Date</label>
+          <input id="post-schedule-date" class="time-input" type="date" required>
+        </div>
+        <div class="field-group">
+          <label for="post-schedule-time">Time</label>
+          <input id="post-schedule-time" class="time-input" type="time" required>
+        </div>
+        <div id="post-schedule-feedback" class="schedule-feedback hidden" role="status" aria-live="polite"></div>
+        <div class="modal-actions">
+          <button id="post-schedule-remove-btn" class="schedule-delete hidden" type="button">Remove Schedule</button>
+          <button id="post-schedule-save-btn" class="add-schedule-btn" type="submit">Save Schedule</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script id="initial-schedules" type="application/json">{{ schedules | tojson }}</script>
+  <script id="initial-filters" type="application/json">{{ {"filters": filters, "presets": preset_filters} | tojson }}</script>
+  <script src="/static/app.js?v={{ asset_version }}"></script>
+</body>
+</html>
