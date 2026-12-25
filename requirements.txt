@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+jinja2
+langchain
+langchain-groq
+langgraph
+fastmcp
+python-dotenv
+requests
+trafilatura
+ddgs
+python-dateutil
+feedparser
+googlenewsdecoder
