@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ post.headline or 'Post Details' }} — DraftDesk</title>
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="detail-nav">
+        <a class="back-link" href="/">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+          <span>Back to Posts</span>
+        </a>
+      </div>
+      <div class="header-actions">
+        <button id="copy-post-btn" class="schedule-btn" type="button">Copy post</button>
+        {% if not post.published %}
+          <button
+            id="detail-schedule-btn"
+            class="schedule-post-btn header-schedule-post-btn{{ ' is-scheduled' if post.scheduled_at else '' }}"
+            type="button"
+            data-scheduled-at="{{ post.scheduled_at or '' }}"
+          >
+            {{ 'Edit Schedule' if post.scheduled_at else 'Schedule Post' }}
+          </button>
+        {% endif %}
+        <button
+          id="detail-post-btn"
+          class="post-btn{{ ' is-posted' if post.published else '' }}"
+          type="button"
+          data-article-number="{{ post.article_number }}"
+          data-headline="{{ post.headline or 'Untitled post' }}"
+          data-has-image="{{ 'true' if post.image_url else 'false' }}"
+          {% if post.published %}disabled aria-disabled="true" title="Already published to LinkedIn"{% endif %}
+        >
+          {{ 'Posted' if post.published else 'Post' }}
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="status-bar" class="status-bar hidden" role="status" aria-live="polite"></div>
+
+    <div class="detail-layout">
+      <article class="post-card detail-post-card">
+        <div id="detail-media" class="card-media detail-media">
+          {% if post.image_url %}
+            <img
+              src="{{ post.image_url }}"
+              alt="{{ post.headline or 'Generated post visual' }}"
+              onerror="handleImageError(this)"
+            >
+            <div class="no-image hidden">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                <circle cx="8.5" cy="9.5" r="1.5"></circle>
+                <path d="M21 16l-5-5-4 4-2.5-2.5L3 19"></path>
+              </svg>
+              <span>No image available</span>
+            </div>
+          {% else %}
+            <div class="no-image">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                <circle cx="8.5" cy="9.5" r="1.5"></circle>
+                <path d="M21 16l-5-5-4 4-2.5-2.5L3 19"></path>
+              </svg>
+              <span>No image generated for this post</span>
+            </div>
+          {% endif %}
+        </div>
+
+        <div class="card-body">
+          <div id="detail-meta" class="card-meta">
+            <span class="badge {{ 'badge-approved' if post.approved else 'badge-draft' }}">
+              {{ 'Approved' if post.approved else 'Draft' }}
+            </span>
+            {% if post.published %}
+              <span id="posted-badge" class="badge badge-posted">Posted</span>
+            {% elif post.scheduled_at %}
+              <span id="scheduled-badge" class="badge badge-scheduled" data-scheduled-at="{{ post.scheduled_at }}">Scheduled</span>
+            {% endif %}
+            {% if post.published_at %}
+              <span class="meta-date" data-date="{{ post.published_at }}">{{ post.published_at[:10] }}</span>
+            {% endif %}
+            {% if post.url %}
+              <a class="meta-link" href="{{ post.url }}" target="_blank" rel="noopener noreferrer">Source</a>
+            {% endif %}
+          </div>
+
+          {% if post.headline %}
+            <h1 class="detail-title">{{ post.headline }}</h1>
+          {% endif %}
+
+          <div id="post-text" class="card-post detail-post-text">{{ post.linkedin_post }}</div>
+
+          <div class="card-footer">
+            <span class="image-name" title="{{ post.image_filename }}">
+              {{ post.image_filename if post.image_filename else 'No image file' }}
+            </span>
+            <span id="saved-indicator" class="meta-date"></span>
+          </div>
+        </div>
+      </article>
+
+      <section class="chat-panel" aria-label="AI Post Editor">
+        <div class="chat-header">
+          <div>
+            <h2>AI Post Editor</h2>
+            <p>Ask to refine this post, then save, edit, or cancel the draft.</p>
+          </div>
+          <button id="clear-chat-btn" class="chat-clear-btn" type="button">Clear</button>
+        </div>
+
+        <div id="chat-messages" class="chat-messages">
+          <div class="chat-bubble chat-assistant">
+            I can edit this post, regenerate its image, or schedule it to publish on LinkedIn. For example: "shorten this post", "make a new minimalist image", or "schedule this for tomorrow at 10:00".
+          </div>
+        </div>
+
+        <form id="chat-form" class="chat-form">
+          <label class="sr-only" for="chat-input">Message to AI editor</label>
+          <textarea
+            id="chat-input"
+            class="chat-input"
+            rows="2"
+            placeholder="Ask AI to edit this post..."
+            required
+          ></textarea>
+          <button id="chat-send-btn" class="chat-send-btn" type="submit">Send</button>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <div id="publish-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="publish-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="publish-modal-title">Publish to LinkedIn</h2>
+          <p>Review before posting publicly to your profile.</p>
+        </div>
+        <button id="publish-close-btn" class="modal-close" type="button" aria-label="Close publish dialog">&times;</button>
+      </div>
+      <div class="publish-preview">
+        <p id="publish-headline" class="publish-headline">{{ post.headline or 'Untitled post' }}</p>
+        <span id="publish-media-note" class="publish-media-note"></span>
+      </div>
+      <div class="modal-actions">
+        <button id="publish-cancel-btn" class="modal-secondary-btn" type="button">Cancel</button>
+        <button id="publish-confirm-btn" class="add-schedule-btn" type="button">Publish Now</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="post-schedule-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="post-schedule-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="post-schedule-modal-title">Schedule LinkedIn Post</h2>
+          <p>{{ post.headline or 'Choose when this post should be published.' }}</p>
+        </div>
+        <button id="post-schedule-close-btn" class="modal-close" type="button" aria-label="Close post schedule dialog">&times;</button>
+      </div>
+
+      <form id="post-schedule-form" class="post-schedule-form">
+        <div class="field-group">
+          <label for="post-schedule-date">Date</label>
+          <input id="post-schedule-date" class="time-input" type="date" required>
+        </div>
+        <div class="field-group">
+          <label for="post-schedule-time">Time</label>
+          <input id="post-schedule-time" class="time-input" type="time" required>
+        </div>
+        <div id="post-schedule-feedback" class="schedule-feedback hidden" role="status" aria-live="polite"></div>
+        <div class="modal-actions">
+          <button id="post-schedule-remove-btn" class="schedule-delete hidden" type="button">Remove Schedule</button>
+          <button id="post-schedule-save-btn" class="add-schedule-btn" type="submit">Save Schedule</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script id="initial-post" type="application/json">{{ post | tojson }}</script>
+  <script id="initial-chat" type="application/json">{{ chat_history | tojson }}</script>
+  <script src="/static/post.js?v={{ asset_version }}"></script>
+</body>
+</html>
