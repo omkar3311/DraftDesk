@@ -87,7 +87,7 @@ def extract_proposed_image(messages):
             if preview_filename:
                 return {
                     "preview_filename": preview_filename,
-                    "image_url": f"/images/{preview_filename}",
+                    "image_url": data.get("image_url") or f"/images/{preview_filename}",
                     "image_prompt": data.get("image_prompt", ""),
                 }
             return None
