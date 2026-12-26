@@ -550,6 +550,14 @@ def home(request: Request):
     )
 
 
+@app.get("/favicon.ico")
+def favicon():
+    return FileResponse(
+        path=str(STATIC_DIR / "favicon.svg"),
+        media_type="image/svg+xml",
+    )
+
+
 @app.get("/posts/{article_number}")
 def post_detail(request: Request, article_number: int):
     post = get_post_by_number(article_number)
