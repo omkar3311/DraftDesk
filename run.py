@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from agents import (
     build_linkedin_post,
     generate_image,
+    generate_image_bytes,
     review_post,
     select_best_news,
     summarize_news,
@@ -17,7 +18,6 @@ from config import (
     IMAGES_DIR,
     MAX_ARTICLES,
     MAX_REVISIONS,
-    NEWS_JSON_PATH,
     OUTPUT_JSON_PATH,
 )
 from news_fetcher import (
@@ -28,9 +28,17 @@ from news_fetcher import (
 from news_fetcher.filters import (
     dedupe_records,
     get_existing_keys,
+    load_existing_news,
     merge_and_save_news,
     normalize_headline,
     normalize_url,
+)
+from storage import (
+    is_remote_url,
+    is_supabase_enabled,
+    load_store,
+    save_store,
+    upload_image_bytes,
 )
 
 STAGES = {
@@ -116,25 +124,12 @@ def fetch_news(on_progress=None):
 
 
 def load_saved_posts():
-    if not OUTPUT_JSON_PATH.exists():
-        return []
-
-    try:
-        with open(OUTPUT_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+    data = load_store("linkedin_posts", [], OUTPUT_JSON_PATH)
+    return data if isinstance(data, list) else []
 
 
 def load_articles():
-    if not NEWS_JSON_PATH.exists():
-        print(f"[Error] News JSON file not found at: {NEWS_JSON_PATH}")
-        return []
-
-    with open(NEWS_JSON_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
+    data = load_existing_news()
     if isinstance(data, list):
         return dedupe_records(data)
     if isinstance(data, dict):
@@ -285,10 +280,16 @@ def image_generator_node(state: PostState):
         state["headline"],
         state["article_number"],
     )
-    output_path = IMAGES_DIR / filename
     print(f"[Image #{state['article_number']}] Generating image: {filename}...")
 
     try:
+        if is_supabase_enabled():
+            image_bytes = generate_image_bytes(prompt)
+            public_url = upload_image_bytes(filename, image_bytes, content_type="image/png")
+            print(f"[Image #{state['article_number']}] Uploaded to Supabase Storage: {public_url}")
+            return {"image_path": public_url}
+
+        output_path = IMAGES_DIR / filename
         saved_path = generate_image(prompt, output_path)
         print(f"[Image #{state['article_number']}] Saved to {saved_path}")
         return {"image_path": str(saved_path)}
@@ -319,10 +320,8 @@ def build_graph():
 
 
 def save_results(results):
-    OUTPUT_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2, ensure_ascii=False)
-    print(f"\n[Done] Saved {len(results)} post(s) to {OUTPUT_JSON_PATH}")
+    save_store("linkedin_posts", results, OUTPUT_JSON_PATH)
+    print(f"\n[Done] Saved {len(results)} post(s) to linkedin_posts store.")
 
 
 def process_single_article(workflow, index, article, report_progress):
@@ -358,6 +357,7 @@ def process_single_article(workflow, index, article, report_progress):
         "linkedin_post": final_state["post"],
         "image_prompt": final_state["image_prompt"],
         "image_path": final_state["image_path"],
+        "image_url": final_state["image_path"] if is_remote_url(final_state["image_path"]) else "",
         "review": final_state["review"],
         "approved": final_state["approved"],
         "revisions": final_state["revisions"],
