@@ -9,6 +9,12 @@ It combines parallel news aggregation, intelligent article selection, multi-agen
 Instead of manually searching for news, researching articles, writing posts, and creating visuals, DraftDesk automates the entire editorial workflow while keeping the final publishing decisions under human control.
 
 ---
+# Product Demo :
+
+
+https://github.com/user-attachments/assets/db8868a9-6bb3-470f-a07b-e8e14e3423f9
+
+
 
 ## Overview
 
