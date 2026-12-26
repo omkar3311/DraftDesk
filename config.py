@@ -13,6 +13,8 @@ IMAGES_DIR = OUTPUT_DIR / "images"
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR = BASE_DIR / "static"
 
+BUCKET = "filestore"
+
 FETCH_SCRIPTS = [
     FETCHER_DIR / "autonomous_observer.py",
     FETCHER_DIR / "web_news_fetcher.py",
@@ -23,6 +25,7 @@ SCHEDULES_JSON_PATH = DATA_DIR / "schedules.json"
 POST_SCHEDULES_JSON_PATH = DATA_DIR / "post_schedules.json"
 FILTERS_JSON_PATH = DATA_DIR / "filters.json"
 CHAT_HISTORY_JSON_PATH = DATA_DIR / "chat_history.json"
+RUN_STATUS_JSON_PATH = DATA_DIR / "run_status.json"
 OUTPUT_JSON_PATH = OUTPUT_DIR / "linkedin_posts.json"
 
 GROQ_API_KEYS = [
@@ -55,6 +58,15 @@ LINKEDIN_SCOPES = os.getenv(
     "LINKEDIN_SCOPES",
     "openid profile email w_member_social",
 ).strip()
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+SUPABASE_TABLE = os.getenv("SUPABASE_TABLE", "news_fetcher").strip() or "news_fetcher"
+SUPABASE_BUCKET = os.getenv("SUPABASE_BUCKET", "filestore").strip() or "filestore"
+SUPABASE_IMAGE_FOLDER = (
+    os.getenv("SUPABASE_IMAGE_FOLDER", "news_fetcher").strip().strip("/")
+    or "news_fetcher"
+)
 
 MAX_ARTICLES = 3
 MAX_REVISIONS = 2
