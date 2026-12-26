@@ -8,20 +8,27 @@ from pathlib import Path
 from langchain_core.tools import tool
 
 from config import IMAGES_DIR, OUTPUT_JSON_PATH, POST_SCHEDULES_JSON_PATH
+from storage import (
+    delete_preview_object,
+    download_preview_bytes,
+    extract_image_filename,
+    is_supabase_enabled,
+    load_store,
+    save_store,
+    upload_image_bytes,
+    upload_preview_bytes,
+)
 
 post_schedules_lock = threading.Lock()
 
 
 def load_posts_file():
-    if not OUTPUT_JSON_PATH.exists():
-        return []
+    data = load_store("linkedin_posts", [], OUTPUT_JSON_PATH)
+    return data if isinstance(data, list) else []
 
-    try:
-        with open(OUTPUT_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+
+def save_posts_file(posts):
+    save_store("linkedin_posts", posts, OUTPUT_JSON_PATH)
 
 
 def find_post(posts, article_number):
@@ -39,30 +46,28 @@ def make_image_filename(slug, headline, article_number):
     return f"{cleaned[:80]}.png"
 
 
-def safe_preview_path(preview_filename):
+def sanitize_preview_filename(preview_filename: str) -> str:
     name = Path(preview_filename or "").name
     if not name.startswith("preview_") or not name.endswith(".png"):
+        return ""
+    return name
+
+
+def safe_preview_path(preview_filename):
+    name = sanitize_preview_filename(preview_filename)
+    if not name:
         return None
     path = IMAGES_DIR / name
     return path if path.exists() else None
 
 
 def load_post_schedules():
-    if not POST_SCHEDULES_JSON_PATH.exists():
-        return []
-
-    try:
-        with open(POST_SCHEDULES_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+    data = load_store("post_schedules", [], POST_SCHEDULES_JSON_PATH)
+    return data if isinstance(data, list) else []
 
 
 def save_post_schedules(items):
-    POST_SCHEDULES_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(POST_SCHEDULES_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(items, f, indent=2, ensure_ascii=False)
+    save_store("post_schedules", items, POST_SCHEDULES_JSON_PATH)
 
 
 def get_post_schedule(article_number):
@@ -161,23 +166,34 @@ def get_article_summary(article_number: int) -> str:
 
 @tool
 def regenerate_image_preview(article_number: int, image_prompt: str) -> str:
-    """Generate a temporary preview image from a Flux prompt without replacing the saved post image."""
-    from agents.image_generator import generate_image
+    """Generate a temporary preview image and persist it in Supabase Storage (or local fallback)."""
+    from agents.image_generator import generate_image_bytes
 
     prompt = image_prompt.strip()
     if not prompt:
         return json.dumps({"error": "Image prompt cannot be empty."})
 
     preview_filename = f"preview_{article_number}_{uuid.uuid4().hex[:8]}.png"
-    output_path = IMAGES_DIR / preview_filename
 
     try:
-        generate_image(prompt, output_path)
+        image_bytes = generate_image_bytes(prompt)
+        if is_supabase_enabled():
+            image_url = upload_preview_bytes(
+                preview_filename,
+                image_bytes,
+                content_type="image/png",
+            )
+        else:
+            output_path = IMAGES_DIR / preview_filename
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(image_bytes)
+            image_url = f"/images/{preview_filename}"
     except Exception as error:
         return json.dumps({"error": str(error)})
 
     return json.dumps({
         "preview_filename": preview_filename,
+        "image_url": image_url,
         "image_prompt": prompt,
     })
 
@@ -219,17 +235,14 @@ def update_post_in_json(article_number: int, new_text: str):
 
     target["linkedin_post"] = cleaned
     target["updated_at"] = datetime.now().astimezone().isoformat()
-
-    OUTPUT_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(posts, f, indent=2, ensure_ascii=False)
+    save_posts_file(posts)
 
     return target
 
 
 def apply_regenerated_image(article_number: int, preview_filename: str, image_prompt: str = ""):
-    preview_path = safe_preview_path(preview_filename)
-    if not preview_path:
+    clean_preview = sanitize_preview_filename(preview_filename)
+    if not clean_preview:
         raise FileNotFoundError("Preview image not found or expired.")
 
     posts = load_posts_file()
@@ -237,7 +250,20 @@ def apply_regenerated_image(article_number: int, preview_filename: str, image_pr
     if not target:
         return None
 
-    existing_name = Path(target.get("image_path") or "").name
+    image_bytes = None
+    local_preview_path = None
+    if is_supabase_enabled():
+        image_bytes = download_preview_bytes(clean_preview)
+
+    if image_bytes is None:
+        local_preview_path = safe_preview_path(clean_preview)
+        if local_preview_path:
+            image_bytes = local_preview_path.read_bytes()
+
+    if image_bytes is None:
+        raise FileNotFoundError("Preview image not found or expired.")
+
+    existing_name = extract_image_filename(target.get("image_url") or target.get("image_path") or "")
     if existing_name and not existing_name.startswith("preview_"):
         final_name = existing_name
     else:
@@ -247,25 +273,39 @@ def apply_regenerated_image(article_number: int, preview_filename: str, image_pr
             article_number,
         )
 
-    final_path = IMAGES_DIR / final_name
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    preview_path.replace(final_path)
+    if is_supabase_enabled():
+        public_url = upload_image_bytes(final_name, image_bytes, content_type="image/png")
+        target["image_path"] = public_url
+        target["image_url"] = public_url
+        if local_preview_path:
+            local_preview_path.unlink(missing_ok=True)
+    else:
+        final_path = IMAGES_DIR / final_name
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        final_path.write_bytes(image_bytes)
+        if local_preview_path:
+            local_preview_path.unlink(missing_ok=True)
+        target["image_path"] = str(final_path)
 
-    target["image_path"] = str(final_path)
     if image_prompt.strip():
         target["image_prompt"] = image_prompt.strip()
     target["image_updated_at"] = datetime.now().astimezone().isoformat()
+    save_posts_file(posts)
 
-    OUTPUT_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(posts, f, indent=2, ensure_ascii=False)
+    if is_supabase_enabled():
+        delete_preview_object(clean_preview)
 
     return target
 
 
 def discard_preview_image(preview_filename: str):
-    preview_path = safe_preview_path(preview_filename)
+    clean_preview = sanitize_preview_filename(preview_filename)
+    if not clean_preview:
+        return False
+
+    removed_remote = delete_preview_object(clean_preview) if is_supabase_enabled() else False
+    preview_path = safe_preview_path(clean_preview)
     if preview_path:
         preview_path.unlink(missing_ok=True)
         return True
-    return False
+    return removed_remote
