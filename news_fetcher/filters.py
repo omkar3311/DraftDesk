@@ -4,6 +4,8 @@ import threading
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
+from storage import load_store, save_store
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_FILE = BASE_DIR / "data" / "news.json"
 FILTERS_FILE = BASE_DIR / "data" / "filters.json"
@@ -260,21 +262,14 @@ def is_ai_related(text):
 
 
 def load_extra_filters():
-    if not FILTERS_FILE.exists():
+    data = load_store("filters", [], FILTERS_FILE)
+    if not isinstance(data, list):
         return []
-
-    try:
-        with open(FILTERS_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-            if not isinstance(data, list):
-                return []
-            return [
-                item.strip().lower()
-                for item in data
-                if isinstance(item, str) and item.strip()
-            ]
-    except (json.JSONDecodeError, OSError):
-        return []
+    return [
+        item.strip().lower()
+        for item in data
+        if isinstance(item, str) and item.strip()
+    ]
 
 
 def matches_extra_filters(text, extra_filters):
@@ -306,21 +301,12 @@ def normalize_headline(headline):
 
 
 def load_existing_news():
-    if not OUTPUT_FILE.exists():
-        return []
-
-    try:
-        with open(OUTPUT_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+    data = load_store("news", [], OUTPUT_FILE)
+    return data if isinstance(data, list) else []
 
 
 def save_news(news):
-    OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as file:
-        json.dump(news, file, indent=2, ensure_ascii=False)
+    save_store("news", news, OUTPUT_FILE)
 
 
 def dedupe_records(records, existing_records=None):
