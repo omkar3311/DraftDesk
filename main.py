@@ -9,7 +9,7 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -26,11 +26,20 @@ from config import (
     IMAGES_DIR,
     MAX_SCHEDULES,
     PRESET_FILTERS,
+    RUN_STATUS_JSON_PATH,
     SCHEDULES_JSON_PATH,
     STATIC_DIR,
     TEMPLATES_DIR,
 )
 from run import STAGES, build_graph, load_saved_posts, run_pipeline, save_results
+from storage import (
+    download_preview_bytes,
+    extract_image_filename,
+    is_remote_url,
+    is_supabase_enabled,
+    load_store,
+    save_store,
+)
 from tools import (
     apply_regenerated_image,
     cancel_post_schedule,
@@ -42,10 +51,6 @@ from tools import (
     update_post_in_json,
 )
 
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
-IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-SCHEDULES_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 workflow = build_graph()
 pipeline_lock = threading.Lock()
@@ -56,8 +61,9 @@ chat_lock = threading.Lock()
 filters_lock = threading.Lock()
 publishing_articles = set()
 stop_event = threading.Event()
-oauth_state = None
-run_status = {
+OAUTH_COOKIE_NAME = "draftdesk_oauth_state"
+STALE_RUN_SECONDS = 600
+DEFAULT_RUN_STATUS = {
     "run_id": 0,
     "running": False,
     "source": "",
@@ -67,6 +73,7 @@ run_status = {
     "started_at": None,
     "last_result": None,
 }
+run_status = dict(DEFAULT_RUN_STATUS)
 
 
 class ScheduleCreate(BaseModel):
@@ -102,45 +109,27 @@ class FilterCreate(BaseModel):
 
 
 def load_filters():
-    if not FILTERS_JSON_PATH.exists():
+    data = load_store("filters", [], FILTERS_JSON_PATH)
+    if not isinstance(data, list):
         return []
-
-    try:
-        with open(FILTERS_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if not isinstance(data, list):
-                return []
-            return [
-                item.strip().lower()
-                for item in data
-                if isinstance(item, str) and item.strip()
-            ]
-    except (json.JSONDecodeError, OSError):
-        return []
+    return [
+        item.strip().lower()
+        for item in data
+        if isinstance(item, str) and item.strip()
+    ]
 
 
 def save_filters(filters):
-    FILTERS_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(FILTERS_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(filters, f, indent=2)
+    save_store("filters", filters, FILTERS_JSON_PATH)
 
 
 def load_all_chats():
-    if not CHAT_HISTORY_JSON_PATH.exists():
-        return {}
-
-    try:
-        with open(CHAT_HISTORY_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
-        return {}
+    data = load_store("chat_history", {}, CHAT_HISTORY_JSON_PATH)
+    return data if isinstance(data, dict) else {}
 
 
 def save_all_chats(chats):
-    CHAT_HISTORY_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(CHAT_HISTORY_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(chats, f, indent=2, ensure_ascii=False)
+    save_store("chat_history", chats, CHAT_HISTORY_JSON_PATH)
 
 
 def get_post_chat(article_number):
@@ -181,69 +170,123 @@ def update_chat_message(article_number, message_id, **updates):
 
 
 def load_schedules():
-    if not SCHEDULES_JSON_PATH.exists():
-        return []
-
-    try:
-        with open(SCHEDULES_JSON_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
+    data = load_store("schedules", [], SCHEDULES_JSON_PATH)
+    return data if isinstance(data, list) else []
 
 
 def save_schedules(schedules):
-    SCHEDULES_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(SCHEDULES_JSON_PATH, "w", encoding="utf-8") as f:
-        json.dump(schedules, f, indent=2)
+    save_store("schedules", schedules, SCHEDULES_JSON_PATH)
 
 
 def is_valid_time(value):
     return bool(re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value))
 
 
+def _normalize_run_status(data):
+    normalized = dict(DEFAULT_RUN_STATUS)
+    if isinstance(data, dict):
+        for key in DEFAULT_RUN_STATUS:
+            if key in data:
+                normalized[key] = data[key]
+    return normalized
+
+
+def _is_stale_run(status):
+    if not status.get("running"):
+        return False
+    started_at = status.get("started_at")
+    if not started_at:
+        return True
+    try:
+        started_dt = datetime.fromisoformat(started_at)
+        now_dt = datetime.now(started_dt.tzinfo) if started_dt.tzinfo else datetime.now()
+        return (now_dt - started_dt).total_seconds() > STALE_RUN_SECONDS
+    except ValueError:
+        return True
+
+
+def load_run_status():
+    raw = load_store("run_status", DEFAULT_RUN_STATUS, RUN_STATUS_JSON_PATH)
+    status = _normalize_run_status(raw)
+    if _is_stale_run(status):
+        status["running"] = False
+        status["stage"] = ""
+        status["stage_index"] = 0
+        status["stage_message"] = ""
+        status["started_at"] = None
+        save_store("run_status", status, RUN_STATUS_JSON_PATH)
+    return status
+
+
+def save_run_status(status):
+    normalized = _normalize_run_status(status)
+    save_store("run_status", normalized, RUN_STATUS_JSON_PATH)
+    return normalized
+
+
 def start_run_status(source):
     started_at = datetime.now().astimezone().isoformat()
     with status_lock:
-        run_status["run_id"] += 1
-        run_status["running"] = True
-        run_status["source"] = source
-        run_status["stage"] = "fetch"
-        run_status["stage_index"] = 0
-        run_status["stage_message"] = "Fetching AI news from MCP, Web Search, and Google News..."
-        run_status["started_at"] = started_at
-        return run_status["run_id"]
+        current = load_run_status()
+        current["run_id"] = int(current.get("run_id") or 0) + 1
+        current["running"] = True
+        current["source"] = source
+        current["stage"] = "fetch"
+        current["stage_index"] = 0
+        current["stage_message"] = "Fetching AI news from MCP, Web Search, and Google News..."
+        current["started_at"] = started_at
+        run_status.clear()
+        run_status.update(current)
+        save_run_status(current)
+        return current["run_id"]
 
 
 def update_run_stage(stage, message):
     with status_lock:
-        if not run_status["running"]:
+        if not run_status.get("running"):
+            current = load_run_status()
+            if not current.get("running"):
+                return
+            run_status.clear()
+            run_status.update(current)
+
+        next_index = STAGES.get(stage, run_status["stage_index"])
+        if (
+            run_status.get("stage") == stage
+            and run_status.get("stage_index") == next_index
+            and run_status.get("stage_message") == message
+        ):
             return
+
         run_status["stage"] = stage
-        run_status["stage_index"] = STAGES.get(stage, run_status["stage_index"])
+        run_status["stage_index"] = next_index
         run_status["stage_message"] = message
+        save_run_status(run_status)
 
 
 def finish_run_status(run_id, source, new_count=0, error=""):
     with status_lock:
-        run_status["running"] = False
-        run_status["source"] = ""
-        run_status["stage"] = ""
-        run_status["stage_index"] = 0
-        run_status["stage_message"] = ""
-        run_status["started_at"] = None
-        run_status["last_result"] = {
+        current = load_run_status()
+        current["running"] = False
+        current["source"] = ""
+        current["stage"] = ""
+        current["stage_index"] = 0
+        current["stage_message"] = ""
+        current["started_at"] = None
+        current["last_result"] = {
             "run_id": run_id,
             "source": source,
             "new_count": new_count,
             "error": error,
             "finished_at": datetime.now().astimezone().isoformat(),
         }
+        run_status.clear()
+        run_status.update(current)
+        save_run_status(current)
 
 
 def get_run_status():
-    with status_lock:
-        return dict(run_status)
+    return load_run_status()
 
 
 def run_scheduled_pipeline(schedule_time):
@@ -283,11 +326,14 @@ def execute_linkedin_publish(article_number):
         post_text = target.get("linkedin_post", "")
         headline = target.get("headline", "")
         description = target.get("image_prompt", "") or headline
-        raw_image_path = target.get("image_path") or ""
+        raw_image_path = (target.get("image_url") or target.get("image_path") or "").strip()
 
-    filename = Path(raw_image_path).name if raw_image_path else ""
-    resolved_image = IMAGES_DIR / filename if filename else None
-    image_path = str(resolved_image) if resolved_image and resolved_image.exists() else ""
+    if is_remote_url(raw_image_path):
+        image_path = raw_image_path
+    else:
+        filename = extract_image_filename(raw_image_path)
+        resolved_image = IMAGES_DIR / filename if filename else None
+        image_path = str(resolved_image) if resolved_image and resolved_image.exists() else ""
 
     try:
         result = publish_to_linkedin(
@@ -384,16 +430,34 @@ def scheduler_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    stop_event.clear()
-    thread = threading.Thread(target=scheduler_loop, daemon=True)
-    thread.start()
+    # Background 5-second scheduler loop disabled for serverless deployment;
+    # scheduler_loop(), run_scheduled_pipeline(), and publish_due_posts() remain
+    # intact for future HTTP cron endpoints.
     yield
-    stop_event.set()
 
 
 app = FastAPI(title="DraftDesk", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-app.mount("/images", StaticFiles(directory=str(IMAGES_DIR)), name="images")
+
+
+@app.get("/images/{filename}")
+def serve_image(filename: str):
+    clean_name = Path(filename).name
+    if clean_name.startswith("preview_") and is_supabase_enabled():
+        preview_bytes = download_preview_bytes(clean_name)
+        if preview_bytes is not None:
+            return Response(
+                content=preview_bytes,
+                media_type="image/png",
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(status_code=404, content={"error": "Image not found."})
+
+    local_path = IMAGES_DIR / clean_name
+    if local_path.is_file():
+        return FileResponse(local_path)
+
+    return JSONResponse(status_code=404, content={"error": "Image not found."})
 
 
 def get_post_schedule_map():
@@ -407,10 +471,23 @@ def get_post_schedule_map():
 
 def format_post_for_ui(post, schedule_map=None):
     item = dict(post)
-    image_path = item.get("image_path") or ""
-    filename = Path(image_path).name if image_path else ""
+    raw_image = (item.get("image_url") or item.get("image_path") or "").strip()
+    filename = extract_image_filename(raw_image)
 
-    if filename and (IMAGES_DIR / filename).exists():
+    if is_remote_url(raw_image):
+        display_url = raw_image
+        updated_at = item.get("image_updated_at")
+        if updated_at:
+            try:
+                version = int(datetime.fromisoformat(updated_at).timestamp())
+            except ValueError:
+                version = re.sub(r"[^0-9]", "", str(updated_at))[:14]
+            if version:
+                sep = "&" if "?" in display_url else "?"
+                display_url = f"{display_url}{sep}t={version}"
+        item["image_url"] = display_url
+        item["image_filename"] = filename
+    elif filename and (IMAGES_DIR / filename).exists():
         mtime = int((IMAGES_DIR / filename).stat().st_mtime)
         item["image_url"] = f"/images/{filename}?t={mtime}"
         item["image_filename"] = filename
@@ -537,11 +614,21 @@ def chat_with_editor(article_number: int, payload: PostChatRequest):
 @app.delete("/api/posts/{article_number}/chat")
 def clear_post_chat(article_number: int):
     key = str(article_number)
+    pending_previews = []
     with chat_lock:
         chats = load_all_chats()
         if key in chats:
+            for item in chats[key]:
+                if item.get("proposed_image_status") == "pending":
+                    proposed_img = item.get("proposed_image") or {}
+                    fname = proposed_img.get("preview_filename")
+                    if fname:
+                        pending_previews.append(fname)
             del chats[key]
             save_all_chats(chats)
+
+    for fname in pending_previews:
+        discard_preview_image(fname)
     return {"ok": True}
 
 
@@ -625,6 +712,14 @@ def generate_posts():
             content={"error": "A post generation run is already in progress."},
         )
 
+    current_status = load_run_status()
+    if current_status.get("running"):
+        pipeline_lock.release()
+        return JSONResponse(
+            status_code=409,
+            content={"error": "A post generation run is already in progress."},
+        )
+
     run_id = start_run_status("manual")
     try:
         output = run_pipeline(workflow=workflow, on_progress=update_run_stage)
@@ -646,26 +741,38 @@ def generate_posts():
 
 @app.get("/auth/linkedin")
 def linkedin_auth():
-    global oauth_state
     try:
-        oauth_state = secrets.token_urlsafe(24)
-        return RedirectResponse(url=build_auth_url(oauth_state))
+        state_token = secrets.token_urlsafe(24)
+        response = RedirectResponse(url=build_auth_url(state_token))
+        response.set_cookie(
+            key=OAUTH_COOKIE_NAME,
+            value=state_token,
+            max_age=600,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
     except Exception as error:
         return JSONResponse(status_code=500, content={"error": str(error)})
 
 
 @app.get("/auth/linkedin/callback")
-def linkedin_callback(code: str = "", state: str = "", error: str = ""):
-    global oauth_state
+def linkedin_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    expected_state = request.cookies.get(OAUTH_COOKIE_NAME, "")
     if error:
-        return RedirectResponse(url=f"/?linkedin_error={error}")
-    if not code or not state or state != oauth_state:
-        return RedirectResponse(url="/?linkedin_error=invalid_state")
+        resp = RedirectResponse(url=f"/?linkedin_error={error}")
+        resp.delete_cookie(OAUTH_COOKIE_NAME)
+        return resp
+    if not code or not state or not expected_state or state != expected_state:
+        resp = RedirectResponse(url="/?linkedin_error=invalid_state")
+        resp.delete_cookie(OAUTH_COOKIE_NAME)
+        return resp
 
     try:
         exchange_code_for_token(code)
-        oauth_state = None
-        return RedirectResponse(url="/?linkedin=connected")
+        resp = RedirectResponse(url="/?linkedin=connected")
+        resp.delete_cookie(OAUTH_COOKIE_NAME)
+        return resp
     except Exception as exc:
         return JSONResponse(status_code=500, content={"error": str(exc)})
 
